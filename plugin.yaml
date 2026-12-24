@@ -1,0 +1,63 @@
+name: hermes-octopus
+version: 1.0.0-rc.1
+description: Direct messages between Hermes background workers, with optional campaign recording.
+kind: standalone
+provides_tools:
+  - octopus_team
+  - octopus_roster
+  - octopus_send
+  - octopus_ack
+  - octopus_inbox
+  - octopus_status
+provides_hooks:
+  - pre_tool_call
+  - on_tool_start
+  - subagent_start
+  - post_tool_call
+  - subagent_stop
+  - pre_api_request
+  - post_compaction
+  - agent_loop_stopped
+  - pre_command
+  - on_session_reset
+  - on_session_delete
+  - on_session_finalize
+provides_middleware:
+  - llm_request
+config_schema:
+  delivery_enabled:
+    type: bool
+    description: Enable or disable llm_request peer-mail delivery (false for negative controls).
+  campaign_writes_enabled:
+    type: bool
+    description: Enable or disable verified sole-Secretary child writes to Campaign Manager tools.
+  db_path:
+    type: str
+    description: Optional explicit path for the private SQLite WAL store (defaults to profile plugin-data/hermes-octopus/octopus.sqlite3).
+  max_body_bytes:
+    type: int
+    description: Maximum UTF-8 byte length of a single peer message body.
+  max_outstanding_per_recipient:
+    type: int
+    description: Maximum unacknowledged queued messages per recipient.
+  max_deliveries_per_team:
+    type: int
+    description: Maximum total messages accepted within one team.
+  max_reply_depth:
+    type: int
+    description: Maximum reply chain depth.
+  max_retries:
+    type: int
+    description: Maximum delivery attempts per logical message ID.
+  lease_seconds:
+    type: float
+    description: Lease window in seconds preventing concurrent offers of the same message.
+  retention_seconds:
+    type: float
+    description: Maximum message retention TTL in seconds before expiry.
+  reservation_ttl_seconds:
+    type: float
+    description: Maximum reservation TTL in seconds before orphan cleanup.
+  observation_log_path:
+    type: str
+    description: Optional local path for redacted pre_api_request observation JSONL receipts.
