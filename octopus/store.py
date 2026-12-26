@@ -214,6 +214,23 @@ CREATE TABLE IF NOT EXISTS campaign_session_checks (
     PRIMARY KEY (session_id, execution_generation, campaign_id)
 );
 
+CREATE TABLE IF NOT EXISTS coordination (
+    team_id TEXT PRIMARY KEY REFERENCES teams(team_id),
+    dormant INTEGER NOT NULL DEFAULT 0,
+    recovery TEXT NOT NULL DEFAULT '',
+    bound_parent TEXT NOT NULL DEFAULT '',
+    writer_fault TEXT NOT NULL DEFAULT '',
+    notice TEXT NOT NULL DEFAULT '',
+    wake_state TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    seen TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    msg_id TEXT PRIMARY KEY REFERENCES messages(msg_id),
+    decision TEXT NOT NULL, reason TEXT NOT NULL, assignee TEXT
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -568,6 +585,8 @@ class OctopusStore:
     def clear_all(self) -> None:
         with self.write_tx() as conn:
             for tbl in (
+                "coordination",
+                "decisions",
                 "audit_log",
                 "campaign_receipts_index",
                 "campaign_session_checks",

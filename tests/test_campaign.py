@@ -87,6 +87,147 @@ class TestCampaignSecretaryIsolation(unittest.TestCase):
         )
         self.assertTrue(r_pf["observed"], r_pf)
 
+    def test_writer_renewal_requires_a_matching_prior_claim(self) -> None:
+        from types import SimpleNamespace
+        from octopus.campaign import _can_renew_writer
+
+        team = SimpleNamespace(team_id="team", secretary_member_id="recorder")
+        member = SimpleNamespace(member_id="recorder", execution_generation=3,
+                                 child_session_id="now", session_lineage={"before"})
+        claim = dict(team_id="team", secretary_member_id="recorder",
+                     secretary_generation=1, secretary_session_id="before")
+        self.assertTrue(_can_renew_writer(claim, team, member))
+        for mismatch in ({"team_id": "other"}, {"secretary_member_id": "other"},
+                         {"secretary_generation": 0}, {"secretary_generation": 3},
+                         {"secretary_generation": 4}, {"secretary_session_id": "unrelated"}):
+            self.assertFalse(_can_renew_writer(claim | mismatch, team, member), mismatch)
+        team.secretary_member_id = "other"
+        self.assertFalse(_can_renew_writer(claim, team, member))
+        team.secretary_member_id = "recorder"
+        member.member_id = "other"
+        self.assertFalse(_can_renew_writer(claim, team, member))
+
+    def test_delayed_verification_cannot_restore_an_older_generation(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+
+        cid = "camp-disposable-001"
+        slot = self.reg.reserve_member(session_id="parent-1", in_delegated_child=False,
+                                       alias="Recorder", purpose="Record work", role_kind="secretary")
+        label = slot["reservation_label"]
+        self._admit("parent-1", label, "recorder", "agent-recorder", "start")
+        checks = dict(session_id="recorder", in_delegated_child=True, campaign_id=cid,
+                      actor_id="Recorder", run_id="run-demo", preflight_verified=True, verified_version=2)
+        self._observe_bind_and_preflight("recorder", cid, "Recorder", "run-demo", 2)
+        self.assertTrue(self.camp.verify_secretary_binding(**checks)["ok"])
+        other = TeamRegistry(store=self.store, clock=lambda: self.now)
+        delayed = CampaignGuard(other, store=self.store, campaign_writes_enabled=True, clock=lambda: self.now)
+        sampled, release = Event(), Event()
+        resolve = other.resolve_caller
+
+        def pause_after_lookup(**kwargs):
+            snapshot = resolve(**kwargs)
+            sampled.set()
+            self.assertTrue(release.wait(10))
+            return snapshot
+
+        with patch.object(other, "resolve_caller", pause_after_lookup), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(delayed.verify_secretary_binding, **checks)
+            try:
+                self.assertTrue(sampled.wait(10))
+                self.reg.on_subagent_stop(parent_session_id="parent-1", child_session_id="recorder",
+                                          child_status="completed")
+                self.reg.on_tool_start(tool_name="delegate_task", session_id="parent-1", turn_id="resume",
+                                       args={"action": "continue", "subagent_id": "agent-recorder"})
+                self._admit("parent-1", label, "recorder", "agent-recorder", "resume")
+                self._observe_bind_and_preflight("recorder", cid, "Recorder", "run-demo", 2)
+                current = self.camp.verify_secretary_binding(**checks)
+                self.assertTrue(current["ok"], current)
+            finally:
+                release.set()
+            refused = pending.result(timeout=10)
+            self.assertFalse(refused["ok"], "old verification replaced the current writer")
+            self.assertEqual(refused["code"], "not_authorized")
+        with self.store.read_tx() as conn:
+            row = conn.execute("SELECT secretary_generation, binding_token FROM campaign_writers").fetchone()
+            self.assertEqual(tuple(row), (2, current["binding_token"]))
+
+    def test_continued_secretary_must_renew_before_writing(self) -> None:
+        cid = "camp-disposable-001"
+        slot = self.reg.reserve_member(session_id="parent-1", in_delegated_child=False,
+                                       alias="Recorder", purpose="Record work", role_kind="secretary")
+        label = slot["reservation_label"]
+        sid = "recorder"
+        self._admit("parent-1", label, sid, "agent-recorder", "start")
+        child = dict(session_id=sid, in_delegated_child=True)
+        identity = dict(campaign_id=cid, actor_id="Recorder", run_id="run-demo")
+        verify = self.camp.verify_secretary_binding
+        guard = self.camp.evaluate_pre_tool_call
+        observe = self.camp.observe_campaign_tool_result
+        self._observe_bind_and_preflight(sid, cid, "Recorder", "run-demo", 2)
+        initial = verify(**child, **identity, preflight_verified=True, verified_version=2)
+        self.assertTrue(initial["ok"], initial)
+
+        for generation, next_sid in ((2, sid), (3, "resumed")):
+            stop = self.reg.on_subagent_stop(parent_session_id="parent-1", child_session_id=sid,
+                                             child_status="completed")
+            self.assertEqual(stop["decision"], "finished")
+            self.assertEqual(guard(**child, tool_name="campaign_bind")["action"], "block")
+            turn = f"resume-{generation}"
+            self.reg.on_tool_start(tool_name="delegate_task", session_id="parent-1", turn_id=turn,
+                                   args={"action": "continue", "subagent_id": "agent-recorder"})
+            self._admit("parent-1", label, next_sid, "agent-recorder", turn)
+            if next_sid != sid:
+                self.assertEqual(guard(**child, tool_name="campaign_receipt")["action"], "block")
+            sid = next_sid
+            child["session_id"] = sid
+            self.assertEqual(self.reg.get_member(slot["member_id"]).execution_generation, generation)
+            checks = dict(**child, **identity, preflight_verified=True, verified_version=2)
+            self.assertEqual(verify(**checks)["code"], "binding_not_observed")
+            for tool in (SECRETARY_WRITE_TOOLS - {"campaign_bind"}) | PARENT_ONLY_CAMPAIGN_TOOLS:
+                denied = guard(**child, tool_name=tool)
+                self.assertIsNotNone(denied, tool)
+                self.assertEqual(denied["action"], "block", tool)
+            self.assertEqual(guard(**child, tool_name="campaign_bind", args={"campaign_id": "other"})["action"], "block")
+            self.assertIsNone(guard(**child, tool_name="campaign_bind", args=identity))
+            denied = guard(**child, tool_name="mcp_unknown_campaign_bind")
+            self.assertIsNotNone(denied, "unknown binding tool")
+            self.assertEqual(denied["action"], "block")
+            observe(**child, tool_name="campaign_preflight", result={"ok": True, "version": 2})
+            observe(**child, tool_name="campaign_bind", args=identity, result={"ok": True, "version": 2})
+            self.assertFalse(verify(**checks)["ok"], "preflight before binding was accepted")
+            self.assertEqual(verify(**checks)["code"], "preflight_not_observed")
+            observe(**child, tool_name="campaign_preflight", result={"ok": True, "version": 2})
+            observe(**child, tool_name="campaign_preflight", result={"complete": False, "version": 2})
+            self.assertEqual(verify(**checks)["code"], "preflight_not_observed")
+            observe(**child, tool_name="campaign_preflight", result={"ok": True, "version": 2})
+            observe(**child, tool_name="campaign_bind", args=identity, result={"error": "denied"}, status="error")
+            self.assertEqual(verify(**checks)["code"], "binding_not_observed")
+            observe(**child, tool_name="campaign_bind", args=identity, result={"ok": True, "version": 2})
+            self.assertEqual(verify(**checks)["code"], "preflight_not_observed")
+            observe(**child, tool_name="campaign_preflight", result={"ok": True, "version": 2})
+            self.assertEqual(guard(**child, tool_name="campaign_receipt")["action"], "block")
+            for wrong in ({"actor_id": "Other"}, {"run_id": "other-run"}):
+                refused = verify(**(checks | wrong))
+                self.assertFalse(refused["ok"], wrong)
+                self.assertEqual(refused["code"], "binding_identity_mismatch")
+            self.assertEqual(guard(**child, tool_name="campaign_receipt")["action"], "block")
+            renewed = verify(**checks)
+            self.assertTrue(renewed["ok"], renewed)
+            self.assertNotEqual(renewed["binding_token"], initial["binding_token"])
+            initial = renewed
+            self.assertIsNone(guard(**child, tool_name="campaign_receipt"))
+            with self.store.read_tx() as conn:
+                rows = conn.execute("SELECT secretary_session_id, secretary_generation, secretary_member_id "
+                                    "FROM campaign_writers WHERE status = 'active'").fetchall()
+                self.assertEqual([tuple(r) for r in rows], [(sid, generation, slot["member_id"])])
+
+        receipt = observe(**child, tool_name="campaign_receipt", args={"receipt_id": "sample-receipt"},
+                          result={"ok": True, "campaign_id": cid, "version": 3})
+        self.assertEqual(receipt["status"], "confirmed")
+        self.assertEqual(receipt["recorded_version"], 3)
+
     def test_registry_reset_removes_verified_campaign_session(self) -> None:
         cid = "camp-disposable-001"
         slot = self.reg.reserve_member(session_id="parent-1", in_delegated_child=False,
@@ -108,14 +249,18 @@ class TestCampaignSecretaryIsolation(unittest.TestCase):
                 self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
         self.assertIsNone(self.reg.get_team(self.team["team_id"]))
 
-    def test_parent_can_record_without_appointing_a_secretary(self) -> None:
+    def test_campaign_parent_retains_reconciliation_not_recording(self) -> None:
         self.assertFalse(self.reg.get_team(self.team["team_id"]).secretary_member_id)
         worker = self.reg.reserve_member(session_id="parent-1", in_delegated_child=False,
                                          alias="Reader", purpose="Inspect example")
         self._admit("parent-1", worker["reservation_label"], "reader", "agent-reader", "turn-a")
         for tool in ("campaign_work_package", "campaign_receipt", "campaign_reconcile"):
-            self.assertIsNone(self.camp.evaluate_pre_tool_call(
-                tool_name=tool, session_id="parent-1", in_delegated_child=False))
+            verdict = self.camp.evaluate_pre_tool_call(
+                tool_name=tool, session_id="parent-1", in_delegated_child=False)
+            if tool == "campaign_reconcile":
+                self.assertIsNone(verdict)
+            else:
+                self.assertEqual(verdict["action"], "block")
             denied = self.camp.evaluate_pre_tool_call(
                 tool_name=tool, session_id="reader", in_delegated_child=True)
             self.assertEqual(denied["action"], "block")

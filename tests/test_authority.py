@@ -71,6 +71,7 @@ class TestTeamAuthority(unittest.TestCase):
             session_id="parent-1",
             in_delegated_child=False,
             activation_mode="persistent",
+            owner_session_key="session-example",
             objective="Analyze report discrepancy sequentially, add specialist if needed",
         )
         self.assertTrue(opened["ok"], opened)
@@ -194,7 +195,7 @@ class TestTeamAuthority(unittest.TestCase):
 
         # Unresolved escalation blocks non-forced retirement and close!
         unresolved = self.engine.count_unresolved(p_stat["team_id"])
-        self.assertEqual(unresolved, 1)
+        self.assertEqual(unresolved, 2)
         blocked_retire = self.reg.retire_member(
             session_id="parent-1", in_delegated_child=False, member="Std-A", force=False, unresolved_count=unresolved
         )
@@ -212,6 +213,13 @@ class TestTeamAuthority(unittest.TestCase):
         )
         self.assertTrue(adj["ok"], adj)
         self.assertEqual(adj["adjudicated_by"], "parent")
+        self.assertEqual(self.engine.count_unresolved(p_stat["team_id"]), 2)
+        from octopus.coordination import control
+        for message in (q, ans):
+            decision = control(self.reg.store, "parent-1", False, {
+                "action": "resolve", "msg_id": message["msg_id"], "decision": "accepted",
+                "reason": "Checked both references"}, "")
+            self.assertTrue(decision["ok"], decision)
         self.assertEqual(self.engine.count_unresolved(p_stat["team_id"]), 0)
         closed = self.reg.close_team(
             session_id="parent-1", in_delegated_child=False, force=False, unresolved_count=0

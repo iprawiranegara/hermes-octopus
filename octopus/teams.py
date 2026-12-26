@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Optional
 
+from . import coordination as coord
 from .store import OctopusStore, StoreUnavailableError, is_pid_alive
 
 
@@ -424,6 +425,9 @@ class TeamRegistry:
 
     def _persist_team(self, conn: Any, team: TeamRecord, now: float) -> None:
         team.updated_at = now
+        if team.status == "suspended":
+            conn.execute("UPDATE coordination SET notice='',wake_state='suspended',bound_parent='',recovery='' WHERE team_id=?",
+                         (team.team_id,))
         self._store.upsert_team(conn, team.to_db_row(now))
 
     def _persist_member(self, conn: Any, member: MemberRecord, now: float) -> None:
@@ -435,7 +439,7 @@ class TeamRegistry:
     # ------------------------------------------------------------------
 
     def reconcile_dead_process_members(self) -> dict[str, Any]:
-        """Suspend ONLY running/starting members whose owning OS process PID is confirmed dead.
+        """Suspend active work when the owning process is confirmed dead.
 
         Safe under multi-process access: a live gateway's running workers are never suspended when
         `hermes plugins doctor`, `hermes chat`, or another process opens the same SQLite database.
@@ -451,7 +455,7 @@ class TeamRegistry:
                         continue
                     if m.status not in ("running", "starting"):
                         continue
-                    if team.owner_pid > 0 and not is_pid_alive(team.owner_pid):
+                    if team.owner_pid <= 0 or not is_pid_alive(team.owner_pid):
                         m.status = "suspended"
                         m.pending_continue_authorized = False
                         m.suspension_reason = "runtime_restart_unverified_binding"
@@ -461,6 +465,25 @@ class TeamRegistry:
                             res.status = "revoked"
                             self._store.upsert_reservation(conn, res.to_db_row())
                         suspended_members.append(m.member_id)
+                        affected_teams.add(team.team_id)
+                for team in self._teams.values():
+                    if team.status == "open" and (team.owner_pid <= 0 or not is_pid_alive(team.owner_pid)):
+                        for mid in self._team_members.get(team.team_id, []):
+                            member = self._members[mid]
+                            if member.status == "reserved" or member.pending_continue_authorized:
+                                member.pending_continue_authorized = False
+                                if member.status == "reserved":
+                                    member.status = "revoked"
+                                    res = self._reservations.get(member.reservation_label)
+                                    if res:
+                                        res.status = "revoked"
+                                        self._store.upsert_reservation(conn, res.to_db_row())
+                                self._persist_member(conn, member, now)
+                        team.status = "suspended"
+                        team.suspension_reason = "runtime_restart_unverified_binding"
+                        self._persist_team(conn, team, now)
+                        conn.execute("UPDATE campaign_writers SET status='suspended' WHERE team_id=? AND status='active'",
+                                     (team.team_id,))
                         affected_teams.add(team.team_id)
         except StoreUnavailableError as exc:
             return {"ok": False, "code": "store_unavailable", "error": str(exc)}
@@ -534,11 +557,32 @@ class TeamRegistry:
         clean_key = str(owner_session_key or "").strip()
         clean_campaign = str(campaign_id or "").strip()
         clean_obj = str(objective or "").strip()
+        if clean_mode == "persistent" and not clean_key:
+            return coord.fail("session_key_required")
+        if clean_mode == "persistent" and not clean_obj:
+            return coord.fail("objective_required")
 
         try:
             with self._write_tx() as conn:
                 self.expire_stale_reservations()
                 existing_any = self._get_owned_team(session_id, allow_suspended=True)
+                if clean_key and conn.execute(
+                    "SELECT 1 FROM teams WHERE owner_session_key=? AND owner_session_id!=? AND status!='closed'",
+                    (clean_key, session_id),
+                ).fetchone():
+                    return coord.fail("session_key_in_use")
+                if (existing_any and existing_any.status == "suspended"
+                        and existing_any.suspension_reason == "runtime_restart_unverified_binding"
+                        and existing_any.activation_mode == clean_mode != "persistent"
+                        and clean_key and existing_any.owner_session_key == clean_key
+                        and existing_any.profile_name == str(profile_name or "")
+                        and existing_any.objective == clean_obj
+                        and (existing_any.campaign_id or "") == clean_campaign):
+                    existing_any.status = "open"
+                    existing_any.owner_pid = os.getpid()
+                    existing_any.suspension_reason = ""
+                    self._persist_team(conn, existing_any, self._clock())
+                    self._audit("parent_revalidated", team_id=existing_any.team_id)
                 if existing_any is not None and existing_any.status == "suspended":
                     return {
                         "ok": False,
@@ -553,6 +597,12 @@ class TeamRegistry:
                 existing = existing_any if (existing_any is not None and existing_any.status == "open") else None
                 now = self._clock()
                 if existing is not None:
+                    if existing.activation_mode == "persistent" and (
+                        (clean_obj and existing.objective != clean_obj) or
+                        (clean_key and existing.owner_session_key != clean_key) or
+                        (clean_campaign and existing.campaign_id != clean_campaign)
+                    ):
+                        return coord.fail("objective_mismatch")
                     updated = False
                     if clean_key and existing.owner_session_key != clean_key:
                         if existing.owner_session_key:
@@ -664,6 +714,8 @@ class TeamRegistry:
                     return {"ok": False, "code": "not_authorized", "error": "caller does not own an open team"}
 
                 # Enforce single dedicated Secretary per active team/campaign
+                if coord.state(conn, team.team_id).get("dormant"):
+                    return coord.fail("resume_wave_first")
                 if clean_role == "secretary":
                     if not team.campaign_id:
                         return {
@@ -739,6 +791,7 @@ class TeamRegistry:
                 self._store.upsert_reservation(conn, res.to_db_row())
                 self._persist_member(conn, member, now)
                 if clean_role == "secretary":
+                    conn.execute("UPDATE coordination SET recovery='',bound_parent='',writer_fault='' WHERE team_id=?", (team.team_id,))
                     team.secretary_member_id = member_id
                     self._persist_team(conn, team, now)
 
@@ -784,6 +837,8 @@ class TeamRegistry:
                 team = self._get_owned_open_team(session_id, team_id=team_id)
                 if team is None:
                     return {"ok": False, "code": "not_authorized", "error": "caller does not own an open team"}
+                if coord.state(conn, team.team_id).get("dormant"):
+                    return coord.fail("resume_wave_first")
                 target = self._find_member_in_team(team.team_id, member)
                 if target is None or target.status in ("retired", "revoked"):
                     return {"ok": False, "code": "target_unavailable", "error": "member not found or retired"}
@@ -860,6 +915,8 @@ class TeamRegistry:
                 if target is None:
                     return {"ok": False, "code": "target_unavailable", "error": "member not found"}
                 now = self._clock()
+                if not force and coord.pending(coord.dependencies(conn, team.team_id, target.member_id)):
+                    return coord.fail("unresolved_questions")
                 target.status = "retired"
                 target.pending_continue_authorized = False
                 if target.child_session_id:
@@ -919,7 +976,8 @@ class TeamRegistry:
         session_id: Optional[str],
         in_delegated_child: Optional[bool],
         team_id: Optional[str] = None,
-        force: bool = True,
+        force: bool = False,
+        reason: str = "",
         unresolved_count: int = 0,
     ) -> dict[str, Any]:
         err = self._require_identity(session_id, in_delegated_child)
@@ -942,14 +1000,24 @@ class TeamRegistry:
                 team = self._get_owned_team(session_id, team_id=team_id, allow_suspended=True)
                 if team is None:
                     return {"ok": False, "code": "not_authorized", "error": "caller does not own an open or suspended team"}
+                outstanding = coord.pending(coord.dependencies(conn, team.team_id))
+                if outstanding and force is not True:
+                    return {**coord.fail("unresolved_questions"), "outstanding": outstanding,
+                            "unresolved_count": len(outstanding)}
+                if force is True:
+                    if not isinstance(reason, str) or not reason.strip() or len(reason) > 512:
+                        return coord.fail("reason_required")
+                    coord.audit(conn, team.team_id, "forced_close", reason=reason, exceptions=outstanding)
                 self._close_team_unlocked(conn, team, reason="parent_closed")
         except StoreUnavailableError as exc:
             return {"ok": False, "code": "store_unavailable", "error": str(exc)}
 
-        return {"ok": True, "team_id": team.team_id, "status": "closed"}
+        return {"ok": True, "team_id": team.team_id, "status": "closed", "exceptions": outstanding,
+                "reason": reason if force else None}
 
     def _close_team_unlocked(self, conn: Any, team: TeamRecord, *, reason: str) -> None:
         now = self._clock()
+        conn.execute("UPDATE coordination SET notice='',wake_state='closed',recovery='' WHERE team_id=?", (team.team_id,))
         team.status = "closed"
         team.secretary_member_id = ""
         self._owner_to_team.pop(team.owner_session_id, None)
@@ -1293,6 +1361,8 @@ class TeamRegistry:
                 team = self._teams.get(res.team_id)
                 if team is None or team.status != "open":
                     return {"decision": "rejected_team_closed"}
+                if coord.state(conn, team.team_id).get("dormant"):
+                    return {"decision": "rejected_dormant"}
                 if not parent_session_id or (
                     parent_session_id != team.owner_session_id
                     and parent_session_id not in team.owner_session_lineage
@@ -1362,7 +1432,7 @@ class TeamRegistry:
         status: Optional[str] = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        del args, kwargs
+        del kwargs
         if tool_name != "delegate_task" or not session_id:
             return {"admitted": [], "revoked": [], "revoked_member_ids": []}
 
@@ -1395,6 +1465,14 @@ class TeamRegistry:
             else set()
         )
         call_turn = str(turn_id or "").strip()
+        call = args if isinstance(args, dict) else {}
+        action = call.get("action") or "spawn"
+        if action not in ("spawn", "continue"):
+            return {"admitted": [], "revoked": [], "revoked_member_ids": []}
+        jobs = call.get("tasks") or [call]
+        labels = {match[1] for job in jobs if isinstance(job, dict)
+                  if (match := LABEL_RE.search(str(job.get("goal") or "")))}
+        continued_id = call.get("subagent_id")
 
         admitted: list[str] = []
         revoked: list[str] = []
@@ -1411,7 +1489,14 @@ class TeamRegistry:
                     return {"admitted": [], "revoked": [], "revoked_member_ids": []}
                 now = self._clock()
 
-                for mid in list(self._team_members.get(team.team_id, [])):
+                member_ids = list(self._team_members.get(team.team_id, []))
+                # An uncorrelated failure cannot revoke another overlapping call.
+                if not (labels or dispatched_ids or continued_id):
+                    pending = [self._members[mid] for mid in member_ids
+                               if self._members[mid].status == "starting" or self._members[mid].pending_continue_authorized]
+                    if len(pending) > 1:
+                        return {"admitted": [], "revoked": [], "revoked_member_ids": []}
+                for mid in member_ids:
                     member = self._members[mid]
                     res = self._reservations[member.reservation_label]
 
@@ -1422,6 +1507,10 @@ class TeamRegistry:
                             continue
                         csub = res.candidate_child_subagent_id or ""
                         csid = res.candidate_child_session_id or ""
+                        if action == "continue" or (labels and member.reservation_label not in labels):
+                            continue
+                        if not labels and dispatched_ids and csub not in dispatched_ids:
+                            continue
                         if csub and csid and csub in dispatched_ids:
                             res.status = "bound"
                             member.status = "running"
@@ -1456,6 +1545,10 @@ class TeamRegistry:
                         if call_turn and cont_turn and call_turn != cont_turn:
                             continue
                         csub = member.child_subagent_id or ""
+                        if labels or (continued_id and continued_id != csub):
+                            continue
+                        if not continued_id and dispatched_ids and csub not in dispatched_ids:
+                            continue
                         new_csid = member.pending_continue_child_session_id or member.child_session_id or ""
                         if csub and new_csid and csub in dispatched_ids and member.pending_continue_child_session_id is not None:
                             old_csid = member.child_session_id

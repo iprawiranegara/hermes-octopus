@@ -13,8 +13,9 @@ import secrets
 import time
 from typing import Any, Callable, Optional
 
+from . import coordination as coord
 from .store import OctopusStore, StoreUnavailableError
-from .teams import TeamRegistry
+from .teams import MemberRecord, TeamRecord, TeamRegistry
 
 
 PARENT_ONLY_CAMPAIGN_TOOLS = frozenset({
@@ -42,6 +43,7 @@ READ_ONLY_CAMPAIGN_TOOLS = frozenset({
 
 PROTECTED_CAMPAIGN_TOOLS = PARENT_ONLY_CAMPAIGN_TOOLS | SECRETARY_WRITE_TOOLS
 ALL_CAMPAIGN_TOOLS = PROTECTED_CAMPAIGN_TOOLS | READ_ONLY_CAMPAIGN_TOOLS
+PARENT_ACTORS = frozenset({"parent", "owner", "lead", "orchestrator", "codex-parent", "hermes-parent"})
 
 
 # Only known tool names may supply binding evidence.
@@ -194,6 +196,17 @@ def _canonical_protected_campaign_tool(tool_name: str) -> Optional[str]:
     return _canonical_campaign_tool(tool_name, pool=PROTECTED_CAMPAIGN_TOOLS)
 
 
+def _can_renew_writer(row: Any, team: TeamRecord, member: MemberRecord) -> bool:
+    """Only a later admitted run of the appointed Secretary can renew a claim."""
+    return (
+        row["team_id"] == team.team_id
+        and row["secretary_member_id"] == team.secretary_member_id == member.member_id
+        and 0 < int(row["secretary_generation"]) < member.execution_generation
+        and (row["secretary_session_id"] == member.child_session_id
+             or row["secretary_session_id"] in member.session_lineage)
+    )
+
+
 class CampaignGuard:
     """Enforces sole-Secretary campaign write claims and fail-closed pre_tool_call guards."""
 
@@ -231,12 +244,24 @@ class CampaignGuard:
         """
         del kwargs
         raw_tname = str(tool_name or "").strip()
+        if raw_tname == "tool_call" and isinstance(args, dict):
+            for call in args.get("calls") or []:
+                if isinstance(call, dict) and _canonical_protected_campaign_tool(call.get("name")):
+                    refusal = self.evaluate_pre_tool_call(tool_name=call["name"], args=call.get("arguments"),
+                                                          session_id=session_id, in_delegated_child=in_delegated_child)
+                    if refusal:
+                        return refusal
         tname = _canonical_protected_campaign_tool(raw_tname)
         if tname is None:
             return None
 
-        # Parent context (not a delegated child): never block ordinary chats or parent authority
-        if in_delegated_child is False:
+        # Campaign-bound parents retain adjudication, not routine recording.
+        if in_delegated_child is False and isinstance(session_id, str) and session_id.strip():
+            if tname in ("campaign_work_package", "campaign_receipt", "campaign_update"):
+                try:
+                    return coord.parent_write(self._store, session_id, args)
+                except (StoreUnavailableError, AttributeError):
+                    return {"action": "block", "message": "Campaign authority could not be verified"}
             return None
 
         # Missing or ambiguous identity: fail closed ONLY when an open campaign-bound Octopus team exists
@@ -272,8 +297,9 @@ class CampaignGuard:
 
         # Reject impersonation of parent actor in tool arguments
         if isinstance(args, dict):
-            raw_actor = str(args.get("actor") or args.get("recorded_by") or args.get("recorder_actor") or "").strip().lower()
-            if raw_actor in ("parent", "owner", "lead", "orchestrator", "codex-parent", "hermes-parent"):
+            actors = (str(args.get(k) or "").strip().lower() for k in ("actor", "actor_id", "recorded_by", "recorder_actor"))
+            raw_actor = next((name for name in actors if name in PARENT_ACTORS), None)
+            if raw_actor:
                 return {
                     "action": "block",
                     "message": f"BLOCKED: delegated Secretary must use its own actor identity, never '{raw_actor}'",
@@ -368,6 +394,10 @@ class CampaignGuard:
             or row["secretary_session_id"] != sid
             or int(row["secretary_generation"]) != member.execution_generation
         ):
+            # Keep the old claim exclusive until fresh checks replace it atomically.
+            if (_canonical_trusted_campaign_tool(raw_tname) == "campaign_bind"
+                    and _can_renew_writer(row, team, member)):
+                return None
             return {
                 "action": "block",
                 "message": (
@@ -441,6 +471,19 @@ class CampaignGuard:
     ) -> dict[str, Any]:
         """Observe real Campaign Manager tool outcomes via post_tool_call to verify bindings and index receipts."""
         canon = _canonical_trusted_campaign_tool(tool_name, pool=ALL_CAMPAIGN_TOOLS)
+        if in_delegated_child is False and canon in ("campaign_bind", "campaign_unbind") and session_id:
+            with self._store.write_tx() as conn:
+                current = conn.execute("""SELECT team_id,campaign_id FROM teams JOIN coordination USING(team_id)
+                    WHERE owner_session_id=? AND status='open' AND recovery!=''""", (session_id,)).fetchone()
+                if current:
+                    try:
+                        evidence = json.loads(result) if isinstance(result, str) else result
+                    except ValueError:
+                        evidence = None
+                    valid = (canon == "campaign_bind" and status in (None, "ok", "success")
+                             and _is_bind_succeeded(evidence) and evidence.get("campaign_id") == current["campaign_id"])
+                    conn.execute("UPDATE coordination SET bound_parent=? WHERE team_id=?",
+                                 (session_id if valid else "", current["team_id"]))
         if canon is None or not in_delegated_child:
             return {"observed": False}
         sid = str(session_id or "").strip() if isinstance(session_id, str) else ""
@@ -567,6 +610,11 @@ class CampaignGuard:
                             "UPDATE campaign_writers SET last_verified_version = ?, updated_at = ? WHERE campaign_id = ? AND status = 'active'",
                             (obs_ver, now, cid),
                         )
+                    if canon in ("campaign_bind", "campaign_preflight"):
+                        passed = bound_ok if canon == "campaign_bind" else pf_ok
+                        fault = "" if passed else f"secretary_check:{member.member_id}:{member.execution_generation}:{canon}"
+                        conn.execute("""INSERT INTO coordination(team_id,writer_fault) VALUES(?,?)
+                            ON CONFLICT(team_id) DO UPDATE SET writer_fault=excluded.writer_fault""", (team.team_id, fault))
                     return {"observed": True, "tool": canon, "bound_ok": bool(bound_ok), "preflight_ok": bool(pf_ok), "version": last_ver}
 
                 if canon == "campaign_receipt":
@@ -583,7 +631,12 @@ class CampaignGuard:
                         art_raw = [item["path"] for item in data["artifacts"]
                                    if isinstance(item, dict) and item.get("path")]
                     refs = [str(x).strip() for x in (art_raw if isinstance(art_raw, list) else [art_raw]) if str(x).strip()]
-                    exp_v = int(args_dict.get("expected_version") or 0)
+                    try:
+                        exp_v = int(args_dict.get("expected_version") or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        return {"observed": False, "reason": "invalid_version"}
+                    if not 0 <= exp_v < 2**63:
+                        return {"observed": False, "reason": "invalid_version"}
                     r_existing = conn.execute(
                         "SELECT * FROM campaign_receipts_index WHERE receipt_id = ?", (rid,)
                     ).fetchone()
@@ -681,7 +734,7 @@ class CampaignGuard:
             return {"ok": False, "code": "campaign_mismatch", "error": f"campaign_id {clean_cid!r} does not match team campaign {team.campaign_id!r}"}
 
         clean_actor = str(actor_id or "").strip()
-        if not clean_actor or clean_actor.lower() in ("parent", "owner", "lead", "orchestrator"):
+        if not clean_actor or clean_actor.lower() in PARENT_ACTORS:
             return {"ok": False, "code": "invalid_actor", "error": "Secretary must supply its own non-parent actor_id"}
 
         clean_run = str(run_id or "").strip()
@@ -698,6 +751,8 @@ class CampaignGuard:
         except Exception:
             return {"ok": False, "code": "invalid_version", "error": "verified_version must be a non-negative integer"}
 
+        # A continuation can reuse the session while this verification is in flight.
+        generation = member.execution_generation
         now = self._clock()
         token = "secbind_" + secrets.token_hex(8)
         try:
@@ -708,7 +763,7 @@ class CampaignGuard:
                     SELECT * FROM campaign_session_checks
                     WHERE session_id = ? AND execution_generation = ? AND campaign_id = ?
                     """,
-                    (member.child_session_id or "", member.execution_generation, clean_cid),
+                    (session_id, generation, clean_cid),
                 ).fetchone()
                 if chk is None or not int(chk["bound_ok"]):
                     return {
@@ -728,6 +783,10 @@ class CampaignGuard:
                             f"'{clean_cid}' in this session and generation"
                         ),
                     }
+                if ((chk["observed_actor_id"] and chk["observed_actor_id"] != clean_actor)
+                        or (chk["observed_run_id"] and chk["observed_run_id"] != clean_run)):
+                    return {"ok": False, "code": "binding_identity_mismatch",
+                            "error": "Use the actor and run from the current campaign binding"}
                 obs_ver = int(chk["last_observed_version"] or 0)
                 if obs_ver > 0 and ver != obs_ver:
                     return {
@@ -763,6 +822,20 @@ class CampaignGuard:
                     if existing["handoff_json"]:
                         handoff = json.loads(existing["handoff_json"])
 
+                current = conn.execute(
+                    """
+                    SELECT 1 FROM members m JOIN teams t ON t.team_id = m.team_id
+                    WHERE t.team_id = ? AND t.campaign_id = ? AND t.status = 'open'
+                      AND t.secretary_member_id = m.member_id AND m.member_id = ?
+                      AND m.status = 'running' AND m.role_kind = 'secretary'
+                      AND m.child_session_id = ? AND m.execution_generation = ?
+                    """,
+                    (team.team_id, clean_cid, member.member_id, session_id, generation),
+                ).fetchone()
+                if current is None:
+                    return {"ok": False, "code": "not_authorized",
+                            "error": "Secretary assignment changed during verification"}
+
                 conn.execute(
                     """
                     INSERT INTO campaign_writers (
@@ -792,8 +865,8 @@ class CampaignGuard:
                         team.team_id,
                         member.member_id,
                         member.alias,
-                        member.child_session_id or "",
-                        member.execution_generation,
+                        session_id,
+                        generation,
                         token,
                         clean_actor,
                         clean_run,
@@ -1031,6 +1104,12 @@ class CampaignGuard:
                     "SELECT * FROM campaign_writers WHERE campaign_id = ?",
                     (team.campaign_id,),
                 ).fetchone()
+                current = conn.execute("SELECT * FROM teams WHERE team_id=? AND status='open'", (team.team_id,)).fetchone()
+                if (not current or current['owner_session_id'] != session_id or current['secretary_member_id'] != old_sec_id
+                        or (w and w['team_id'] != team.team_id and w['status'] != 'revoked')):
+                    return coord.fail('stale_appointment')
+                if w and w['status'] == 'frozen':
+                    return coord.fail('campaign_frozen')
                 rcpts = conn.execute(
                     "SELECT receipt_id, package_id, status FROM campaign_receipts_index WHERE campaign_id = ? ORDER BY created_at ASC",
                     (team.campaign_id,),

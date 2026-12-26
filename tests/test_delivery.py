@@ -393,7 +393,7 @@ class TestDeliveryAndIntegrity(unittest.TestCase):
         )
         self.assertTrue(s_fin["ok"], s_fin)
         self.assertEqual(s_fin["status"], "pending_resume")
-        self.reg.close_team(session_id="parent-1", in_delegated_child=False)
+        self.reg.close_team(session_id="parent-1", in_delegated_child=False, force=True, reason="End fixture")
         self.engine.revoke_team(self.reg.get_member(self.alpha_id).team_id)  # type: ignore[union-attr]
         s_closed = self.engine.send_message(
             session_id="child-a", in_delegated_child=True, to="Beta", request_id="closed-1", kind="question", body="Should fail"

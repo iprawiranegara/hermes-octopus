@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from . import coordination as coord
 from .store import OctopusStore, StoreUnavailableError
 from .teams import MemberRecord, TeamRecord, TeamRegistry
 
@@ -23,7 +24,7 @@ from .teams import MemberRecord, TeamRecord, TeamRegistry
 PEER_MAIL_MARKER = "<!-- hermes-octopus-peer-mail -->"
 PEER_MAIL_END = "[/HERMES-OCTOPUS PEER MAIL]"
 PEER_MAIL_ENVELOPE_VERSION = "hermes-octopus-peer-mail/v1"
-VALID_KINDS = frozenset({"question", "answer", "evidence", "status", "escalation"})
+VALID_KINDS = frozenset({"question", "answer", "evidence", "status", "escalation", "verification", "material", "submission"})
 VALID_DISPOSITIONS = frozenset({"open", "answered", "escalated", "withdrawn"})
 SUPPORTED_API_MODES = frozenset({"chat_completions"})
 
@@ -448,21 +449,8 @@ class DeliveryEngine:
         return purged
 
     def count_unresolved(self, team_id: str, *, member_id: Optional[str] = None) -> int:
-        with self._lock:
-            try:
-                with self._store.read_tx() as conn:
-                    self._sync_if_stale_unlocked(conn)
-            except StoreUnavailableError:
-                pass
-            total = 0
-            for m in self._messages.values():
-                if m.team_id != team_id:
-                    continue
-                if member_id is not None and m.recipient_id != member_id and m.sender_id != member_id:
-                    continue
-                if m.kind in ("question", "escalation") and m.disposition == "open" and m.delivery_state != "revoked":
-                    total += 1
-            return total
+        with self._store.read_tx() as conn:
+            return len(coord.pending(coord.dependencies(conn, team_id, member_id)))
 
     def revoke_team(self, team_id: str) -> int:
         revoked = 0
@@ -564,9 +552,21 @@ class DeliveryEngine:
                     now = self._clock()
                     self._expire_messages_unlocked(conn, now)
 
+                    if not conn.execute("SELECT 1 FROM teams WHERE team_id=? AND status='open' AND owner_session_id=?",
+                                        (team.team_id, team.owner_session_id)).fetchone():
+                        return coord.fail("team_closed")
+                    if coord.state(conn, team.team_id).get("dormant"):
+                        return coord.fail("resume_wave_first")
+                    if caller_member and not conn.execute(
+                        "SELECT 1 FROM members WHERE member_id=? AND status='running' AND child_session_id=? AND execution_generation=?",
+                        (sender_id, session_id, caller_member.execution_generation),
+                    ).fetchone():
+                        return coord.fail("stale_sender")
                     target = self._registry.find_team_member(team.team_id, to)
                     if target is None or target.status in ("retired", "revoked"):
                         return {"ok": False, "code": "target_unavailable", "error": "recipient is not available in this team"}
+                    if clean_kind == "submission" and (target.role_kind != "secretary" or not clean_evidence):
+                        return coord.fail("secretary_and_evidence_required")
                     if target.member_id == sender_id:
                         return {"ok": False, "code": "invalid_target", "error": "cannot send peer mail to self"}
                     if target.status == "suspended":
@@ -695,10 +695,11 @@ class DeliveryEngine:
                     if parent_msg is not None and parent_msg.recipient_id == sender_id:
                         updated_parent = copy.copy(parent_msg)
                         updated_parent.delivery_state = "acknowledged"
-                        updated_parent.disposition = "answered"
+                        if clean_kind == "answer":
+                            updated_parent.disposition = "answered"
+                            updated_parent.answered_by_msg_id = msg_id
                         updated_parent.acknowledged_at = now
                         updated_parent.lease_until = 0.0
-                        updated_parent.answered_by_msg_id = msg_id
                         _upsert_message(conn, updated_parent)
                         acknowledged_parent_id = updated_parent.msg_id
 
@@ -926,14 +927,14 @@ class DeliveryEngine:
             with self._store.read_tx() as conn:
                 self._sync_if_stale_unlocked(conn)
                 rows = []
-                unresolved = 0
+                items = coord.dependencies(conn, team.team_id)
+                if role != "parent":
+                    items = [item for item in items if caller_member and item["sender_id"] == caller_member.member_id]
                 for m in self._messages.values():
                     if m.team_id != team.team_id:
                         continue
                     if role == "member" and caller_member is not None and m.sender_id != caller_member.member_id:
                         continue
-                    if m.kind in ("question", "escalation") and m.disposition == "open" and m.delivery_state != "revoked":
-                        unresolved += 1
                     # Metadata only — never copy routine peer discussion bodies into parent status!
                     rows.append({
                         "msg_id": m.msg_id,
@@ -965,7 +966,13 @@ class DeliveryEngine:
                     "suspension_reason": team.suspension_reason or None,
                     "caller_role": role,
                     "message_count": len(rows),
-                    "unresolved_count": unresolved,
+                    "unresolved_count": len(coord.pending(items)),
+                    "activation_mode": team.activation_mode,
+                    "objective": team.objective if role == "parent" else None,
+                    "mode_state": ("suspended" if team.status == "suspended" else
+                                   "dormant" if coord.state(conn, team.team_id).get("dormant") else "active"),
+                    "dependencies": items if role == "parent" else [],
+                    "coordination": coord.state(conn, team.team_id) if role == "parent" else {},
                     "members": members_meta,
                     "messages": rows,
                 }

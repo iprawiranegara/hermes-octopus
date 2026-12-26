@@ -179,7 +179,7 @@ class TestPluginCompatibility(unittest.TestCase):
                 ctx._in_child = True
                 ctx.tools["octopus_send"]({"to": "W2", "request_id": f"m-{i}", "kind": "evidence", "body": f"Note {i}"}, session_id=f"c1-{i}")
                 ctx._in_child = False
-                closed = json.loads(ctx.tools["octopus_team"]({"action": "close", "force": True}, session_id=psid))
+                closed = json.loads(ctx.tools["octopus_team"]({"action": "close", "force": True, "reason": "End fixture"}, session_id=psid))
                 self.assertTrue(closed["ok"])
 
             with sqlite3.connect(str(db_path)) as c:
@@ -243,6 +243,7 @@ class TestPluginCompatibility(unittest.TestCase):
             self.assertFalse(bad_freeze["ok"])
             self.assertEqual(bad_freeze["code"], "no_campaign_bound")
 
+            ctx.sessions._key = "campaign-parent"
             # Open campaign team for camp-A
             t1 = json.loads(ctx.tools["octopus_team"]({"action": "open", "campaign_id": "camp-A", "objective": "T1"}, session_id="p1"))
             self.assertTrue(t1["ok"])
@@ -384,7 +385,7 @@ class TestPluginCompatibility(unittest.TestCase):
             unfrz = json.loads(ctx.tools["octopus_team"]({"action": "unfreeze_campaign"}, session_id="p1"))
             self.assertTrue(unfrz["ok"], unfrz)
 
-            closed = json.loads(ctx.tools["octopus_team"]({"action": "close", "force": True}, session_id="p1"))
+            closed = json.loads(ctx.tools["octopus_team"]({"action": "close", "force": True, "reason": "End fixture"}, session_id="p1"))
             self.assertTrue(closed["ok"])
             with sqlite3.connect(str(db_path)) as c:
                 c.row_factory = sqlite3.Row
@@ -442,6 +443,7 @@ class TestPluginCompatibility(unittest.TestCase):
             "octopus/teams.py",
             "octopus/delivery.py",
             "octopus/campaign.py",
+            "octopus/coordination.py",
             "skills/hermes-octopus-mode/SKILL.md",
         ):
             dst = pdir / rel
@@ -583,7 +585,7 @@ print(json.dumps({{
             self.assertEqual(reopen["code"], "team_suspended")
 
             # Parent CAN explicitly close suspended team, revoking mail cleanly!
-            cls_susp = json.loads(ctx1.tools["octopus_team"]({"action": "close", "force": True}, session_id="tui-p1"))
+            cls_susp = json.loads(ctx1.tools["octopus_team"]({"action": "close", "force": True, "reason": "End fixture"}, session_id="tui-p1"))
             self.assertTrue(cls_susp["ok"], cls_susp)
             with sqlite3.connect(str(db1)) as conn:
                 conn.row_factory = sqlite3.Row
@@ -703,7 +705,7 @@ print(json.dumps({{
             ctx2._in_child = False
             frz = json.loads(ctx2.tools["octopus_team"]({"action": "freeze_campaign", "reason": "hold_before_close"}, session_id="p1"))
             self.assertTrue(frz["ok"], frz)
-            cls1 = json.loads(ctx2.tools["octopus_team"]({"action": "close", "force": True}, session_id="p1"))
+            cls1 = json.loads(ctx2.tools["octopus_team"]({"action": "close", "force": True, "reason": "End fixture"}, session_id="p1"))
             self.assertTrue(cls1["ok"], cls1)
 
             # Open Team 2 for camp-example -> Secretary 2 binds & verifies cleanly AND Team 2 can freeze/unfreeze!

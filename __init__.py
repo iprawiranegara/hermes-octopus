@@ -3,7 +3,7 @@
 Uses ONLY documented public Hermes plugin registration interfaces (ctx.register_tool,
 ctx.register_hook, ctx.register_middleware, ctx.register_skill, ctx.on_unload,
 ctx.get_config, ctx.in_delegated_child, ctx.state.sdk_data_dir / ctx.state.data_dir,
-ctx.sessions.identity, ctx.profile_name).
+ctx.sessions.identity, ctx.inject_message, ctx.profile_name).
 Zero imports from Hermes core, zero tool overrides, zero monkey-patching.
 """
 
@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
+from .octopus import coordination as coord
 from .octopus.campaign import CampaignGuard
 from .octopus.delivery import DeliveryEngine, DeliveryPolicy
 from .octopus.store import OctopusStore, StoreUnavailableError
@@ -146,6 +147,11 @@ def register(ctx: Any) -> None:
         action = str(args.get("action") or "").strip().lower()
         in_child = bool(ctx.in_delegated_child())
 
+        if action in ("resolve", "inspect", "recover_writer", "ack_event", "end_wave", "resume_wave"):
+            result = coord.control(store, session_id, in_child, args, _resolve_session_key(ctx))
+            if result.get("ok") and (action == "resume_wave" or result.get("decision") == "transfer"):
+                coord.check_parent(store, ctx, session_id)
+            return _dump(result)
         if action == "open":
             return _dump(
                 registry.open_team(
@@ -189,15 +195,13 @@ def register(ctx: Any) -> None:
                 return _dump(err)
             if role != "parent" or team is None:
                 return _dump({"ok": False, "code": "not_authorized", "error": "delegated children cannot retire teammates"})
-            target = registry.find_team_member(team.team_id, str(args.get("member") or ""))
-            unresolved = delivery.count_unresolved(team.team_id, member_id=target.member_id) if target else 0
+            # The registry checks pending work inside the retirement transaction.
             res = registry.retire_member(
                 session_id=session_id,
                 in_delegated_child=in_child,
                 member=args.get("member", ""),
                 team_id=args.get("team_id"),
-                force=bool(args.get("force", False)),
-                unresolved_count=unresolved,
+                force=args.get("force") is True,
             )
             if res.get("ok") and res.get("member_id"):
                 delivery.revoke_member(res["member_id"])
@@ -212,13 +216,12 @@ def register(ctx: Any) -> None:
                 return _dump(err)
             if role != "parent" or team is None:
                 return _dump({"ok": False, "code": "not_authorized", "error": "delegated children cannot close teams"})
-            unresolved = delivery.count_unresolved(team.team_id)
             res = registry.close_team(
                 session_id=session_id,
                 in_delegated_child=in_child,
                 team_id=args.get("team_id"),
-                force=bool(args.get("force", True)),
-                unresolved_count=unresolved,
+                force=args.get("force") is True,
+                reason=args.get("reason"),
             )
             if res.get("ok") and res.get("team_id"):
                 delivery.revoke_team(res["team_id"])
@@ -284,7 +287,8 @@ def register(ctx: Any) -> None:
                 "ok": False,
                 "code": "invalid_action",
                 "error": (
-                    "action must be one of open, reserve, revise, retire, close, "
+                    "action must be one of open, reserve, revise, retire, close, resolve, inspect, "
+                    "recover_writer, ack_event, end_wave, resume_wave, "
                     "verify_secretary, replace_secretary, freeze_campaign, unfreeze_campaign"
                 ),
             }
@@ -311,19 +315,23 @@ def register(ctx: Any) -> None:
         if store_error or delivery is None:
             return _dump({"ok": False, "code": "store_unavailable", "error": store_error or "delivery engine not loaded"})
         args = args if isinstance(args, dict) else {}
-        return _dump(
-            delivery.send_message(
-                session_id=session_id,
-                in_delegated_child=bool(ctx.in_delegated_child()),
-                to=args.get("to", ""),
-                request_id=args.get("request_id", ""),
-                kind=args.get("kind", "question"),
-                body=args.get("body", ""),
-                expected_assignment_revision=args.get("expected_assignment_revision"),
-                evidence=args.get("evidence"),
-                reply_to=args.get("reply_to"),
-            )
+        result = delivery.send_message(
+            session_id=session_id,
+            in_delegated_child=bool(ctx.in_delegated_child()),
+            to=args.get("to", ""),
+            request_id=args.get("request_id", ""),
+            kind=args.get("kind", "question"),
+            body=args.get("body", ""),
+            expected_assignment_revision=args.get("expected_assignment_revision"),
+            evidence=args.get("evidence"),
+            reply_to=args.get("reply_to"),
         )
+        if result.get("ok"):
+            if ctx.in_delegated_child():
+                coord.check_worker(store, registry, ctx, session_id)
+            else:
+                coord.check_parent(store, ctx, session_id)
+        return _dump(result)
 
     def handle_octopus_ack(args: Any, *, session_id: Any = None, **kwargs: Any) -> str:
         del kwargs
@@ -367,7 +375,7 @@ def register(ctx: Any) -> None:
     tool_specs = [
         (
             "octopus_team",
-            "Parent manages team membership and closure. An appointed Secretary verifies its own campaign binding. No Secretary is required.",
+            "Parent manages team membership and closure. An appointed Secretary verifies its own campaign binding. Campaign-bound recording requires a Secretary or explicit recovery.",
             {
                 "type": "object",
                 "properties": {
@@ -379,6 +387,7 @@ def register(ctx: Any) -> None:
                             "revise",
                             "retire",
                             "close",
+                            "resolve", "inspect", "recover_writer", "ack_event", "end_wave", "resume_wave",
                             "verify_secretary",
                             "replace_secretary",
                             "freeze_campaign",
@@ -392,7 +401,10 @@ def register(ctx: Any) -> None:
                     "activation_mode": {"type": "string", "enum": ["explicit", "persistent", "runtime"], "description": "Explicit activation reason."},
                     "objective": {"type": "string", "description": "The user's objective in their own words."},
                     "campaign_id": {"type": "string", "description": "Optional active campaign identifier."},
-                    "reason": {"type": "string", "description": "Reason for freezing campaign writes."},
+                    "reason": {"type": "string", "description": "Required for decisions and forced close (up to 512 characters)."},
+                    "notice": {"type": "string", "description": "Current notice ID returned by status."},
+                    "msg_id": {"type": "string", "description": "Message for inspect or resolve."},
+                    "decision": {"type": "string", "enum": ["accepted", "waived", "superseded", "transfer"]},
                     "expected_route": {"type": "object", "description": "Optional expected route metadata."},
                     "member": {"type": "string", "description": "Member alias or member_id for revise/retire."},
                     "team_id": {"type": "string", "description": "Optional team_id."},
@@ -423,7 +435,7 @@ def register(ctx: Any) -> None:
                 "properties": {
                     "to": {"type": "string", "description": "Recipient alias or immutable member_id."},
                     "request_id": {"type": "string", "description": "Caller-chosen idempotency key for this logical send."},
-                    "kind": {"type": "string", "enum": ["question", "answer", "evidence", "status", "escalation"]},
+                    "kind": {"type": "string", "enum": ["question", "answer", "evidence", "status", "escalation", "verification", "material", "submission"]},
                     "body": {"type": "string", "description": "Bounded peer message body."},
                     "expected_assignment_revision": {"type": "integer", "description": "Optional observed recipient assignment revision."},
                     "evidence": {"type": "array", "items": {"type": "string"}, "description": "Optional concise evidence pointers."},
@@ -483,6 +495,8 @@ def register(ctx: Any) -> None:
     def _pre_tool_call(*, tool_name: Any = "", args: Any = None, session_id: Any = None, **kwargs: Any) -> Any:
         if campaign is None:
             return None
+        if tool_name == "delegate_task" and not ctx.in_delegated_child():
+            return coord.delegation_guard(store, session_id, args if isinstance(args, dict) else {})
         return campaign.evaluate_pre_tool_call(
             tool_name=str(tool_name or ""),
             args=args if isinstance(args, dict) else {},
@@ -510,7 +524,7 @@ def register(ctx: Any) -> None:
             for mid in res.get("revoked_member_ids") or []:
                 delivery.revoke_member(mid)
         if campaign is not None:
-            campaign.observe_campaign_tool_result(
+            observation = campaign.observe_campaign_tool_result(
                 tool_name=str(kwargs.get("tool_name") or ""),
                 args=kwargs.get("args") if isinstance(kwargs.get("args"), dict) else {},
                 result=kwargs.get("result"),
@@ -518,11 +532,16 @@ def register(ctx: Any) -> None:
                 in_delegated_child=bool(ctx.in_delegated_child()),
                 status=kwargs.get("status"),
             )
+            if observation.get("tool") in ("campaign_bind", "campaign_preflight"):
+                coord.check_worker(store, registry, ctx, kwargs.get("session_id"))
         return res
 
     def _on_subagent_stop(**kwargs: Any) -> Any:
         if registry is not None:
-            return registry.on_subagent_stop(**kwargs)
+            result = registry.on_subagent_stop(**kwargs)
+            if result.get("decision") == "finished":
+                coord.check_worker(store, registry, ctx, kwargs.get("child_session_id"))
+            return result
         return None
 
     def _on_post_compaction(**kwargs: Any) -> Any:
@@ -665,7 +684,9 @@ def register(ctx: Any) -> None:
     def _llm_request_middleware(request: Any, **kwargs: Any) -> Any:
         if delivery is None:
             return None
-        return delivery.transform_llm_request(request, **kwargs)
+        transformed = delivery.transform_llm_request(request, **kwargs)
+        coord.check_worker(store, registry, ctx, kwargs.get("session_id"))
+        return transformed
 
     ctx.register_middleware("llm_request", _llm_request_middleware)
 
